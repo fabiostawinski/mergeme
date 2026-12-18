@@ -16,6 +16,9 @@ const TARGET_HEIGHT: u32 = 1080;
 const TARGET_FPS: u32 = 30;
 const CRF: &str = "20";
 const PRESET: &str = "medium";
+/// 8-bit 4:2:0, the only pixel format every player and YouTube decodes, and
+/// the one every segment must share for the stream-copy concat to be valid.
+const PIX_FMT: &str = "yuv420p";
 const BUMPER_SECONDS: u32 = 5;
 // The title overlay spans the same duration as the opening month bumper it
 // appears over, so it doesn't disappear while that bumper is still showing.
@@ -395,6 +398,7 @@ fn generate_bumper(work_dir: &Path, name: &str, label: &str) -> Result<PathBuf, 
         "-c:v".into(), "libx264".into(),
         "-crf".into(), CRF.into(),
         "-preset".into(), PRESET.into(),
+        "-pix_fmt".into(), PIX_FMT.into(),
         "-c:a".into(), INTERMEDIATE_AUDIO_CODEC.into(),
         tmp_path_for(&out_path).to_string_lossy().into_owned(),
     ];
@@ -416,7 +420,7 @@ fn generate_outro(work_dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-f", "lavfi", "-i", &format!("color=c=black:s={TARGET_WIDTH}x{TARGET_HEIGHT}:d={OUTRO_SECONDS}:r={TARGET_FPS}")]);
     cmd.args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", &OUTRO_SECONDS.to_string()]);
-    cmd.args(["-c:v", "libx264", "-crf", CRF, "-preset", PRESET, "-c:a", INTERMEDIATE_AUDIO_CODEC]);
+    cmd.args(["-c:v", "libx264", "-crf", CRF, "-preset", PRESET, "-pix_fmt", PIX_FMT, "-c:a", INTERMEDIATE_AUDIO_CODEC]);
     cmd.arg(tmp_path_for(&out_path));
     run_checked_atomic(cmd, &out_path, "generating outro")?;
     Ok(out_path)
@@ -476,7 +480,7 @@ fn normalize_segment(
     }
     cmd.args(["-t", &target_duration.to_string()]);
 
-    cmd.args(["-c:v", "libx264", "-crf", CRF, "-preset", PRESET, "-c:a", INTERMEDIATE_AUDIO_CODEC]);
+    cmd.args(["-c:v", "libx264", "-crf", CRF, "-preset", PRESET, "-pix_fmt", PIX_FMT, "-c:a", INTERMEDIATE_AUDIO_CODEC]);
     cmd.arg(tmp_path_for(&out_path));
     run_checked_atomic(cmd, &out_path, &format!("normalizing {name}"))?;
     Ok(out_path)
@@ -513,7 +517,7 @@ fn normalize_photo(
     cmd.args(["-y", "-loop", "1", "-t", &duration]).arg("-i").arg(&png_path);
     cmd.args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", &duration]);
     cmd.arg("-vf").arg(&vf).args(["-r", &TARGET_FPS.to_string(), "-fps_mode", "cfr"]);
-    cmd.args(["-c:v", "libx264", "-crf", CRF, "-preset", PRESET, "-c:a", INTERMEDIATE_AUDIO_CODEC]);
+    cmd.args(["-c:v", "libx264", "-crf", CRF, "-preset", PRESET, "-pix_fmt", PIX_FMT, "-c:a", INTERMEDIATE_AUDIO_CODEC]);
     cmd.arg(tmp_path_for(&out_path));
     run_checked_atomic(cmd, &out_path, &format!("normalizing {name}"))?;
     Ok(out_path)
@@ -526,7 +530,7 @@ fn normalize_photo(
 fn segment_vf(caption: Option<&str>, rotation_deg: i32) -> String {
     let rotate = rotation_filter(rotation_deg);
     let base = format!(
-        "{rotate}scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=decrease,\
+        "{rotate}scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=decrease:out_range=tv,\
          pad={TARGET_WIDTH}:{TARGET_HEIGHT}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={TARGET_FPS}"
     );
     match caption {
@@ -687,7 +691,7 @@ fn build_final(
     cmd.arg("-y").arg("-i").arg(concat_path).arg("-i").arg(&mixed_audio);
     cmd.arg("-filter_complex").arg(format!("[0:v]{drawtext}"));
     cmd.args(["-map", "[vout]", "-map", "1:a"]);
-    cmd.args(["-c:v", "libx264", "-crf", CRF, "-preset", PRESET, "-c:a", "copy"]);
+    cmd.args(["-c:v", "libx264", "-crf", CRF, "-preset", PRESET, "-pix_fmt", PIX_FMT, "-c:a", "copy"]);
     cmd.arg(tmp_path_for(out_path));
     run_checked_atomic(cmd, out_path, "final assembly")
 }
