@@ -97,6 +97,7 @@ Flags:
 - `--work-dir <dir>` — where intermediate files go; default `.<output-stem>-work` next to the output. Not cleaned up automatically.
 - `--jobs <n>` — how many batches to encode in parallel; default up to 4
 - `--photo-seconds <n>` — how long each picture is shown for; default `2`
+- `--timezone <±HH:MM>` — UTC offset (e.g. `-03:00`) for labeling files whose metadata records no time zone; default: the zone most other files record, else this computer's zone
 - `--no-overlays` — skip the "Month Year" title cards and the burned-in date/time label on each clip
 - `--marker <filename-or-path>=<label text>` — insert a bumper card with custom text right before that clip; works even with `--no-overlays`, and repeatable for multiple markers
 - `--marker <label text>` (no `=`) — insert a bumper card with that text at the very start of the video, overriding whatever else would land there
@@ -106,8 +107,16 @@ Flags:
 
 Each video's or picture's capture time is resolved, in order: a Google
 Takeout sidecar JSON's `photoTakenTime.timestamp` (most reliable when
-exported via Takeout), then EXIF `CreateDate`/`DateTimeOriginal` via
-`exiftool`, then filesystem modified time.
+exported via Takeout), then the file's own metadata via `exiftool`, then
+filesystem modified time. From the metadata, a date that records its zone
+(QuickTime `CreationDate`, or EXIF `DateTimeOriginal` with
+`OffsetTimeOriginal`) comes first; then QuickTime `CreateDate`, which is UTC;
+then a bare EXIF `DateTimeOriginal`.
+
+Clips are sorted by the actual moment they were taken, and their date labels
+and month cards show the local time where they were shot. A file that records
+no zone (drone and action-camera clips usually don't) is shown in the zone
+most of the other files record, or in `--timezone` if given.
 
 ## Notes
 

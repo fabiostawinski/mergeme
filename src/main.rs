@@ -1,6 +1,6 @@
 use mergeme::{
-    group_into_batches, is_readable_image, is_readable_video, load_items, media_kind, month_boundaries, scan_media,
-    MediaItem, MediaKind,
+    group_into_batches, is_readable_image, is_readable_video, load_items, media_kind, month_boundaries, parse_utc_offset,
+    scan_media, LoadedMedia, MediaItem, MediaKind,
 };
 use std::collections::HashMap;
 use std::env;
@@ -57,13 +57,16 @@ struct Args {
     /// card before the very first item, overriding whatever else landed
     /// there (an automatic month marker or a filename-keyed `--marker`).
     intro_marker: Option<String>,
+    /// `--timezone`: the UTC offset to label clips whose metadata records no
+    /// zone, instead of the zone most other clips record.
+    timezone: Option<chrono::FixedOffset>,
 }
 
 fn print_usage() {
     eprintln!(
         "Usage: mergeme --input <dir> --output <file> --title <text> --song <audio file> \
          [--song-volume <0.0-1.0>] [--work-dir <dir>] [--jobs <n>] [--dry-run] \
-         [--photo-seconds <n>] [--no-overlays] [--rotate <filename-or-path>=<90|180|270> ...] \
+         [--photo-seconds <n>] [--no-overlays] [--timezone <+-HH:MM>] [--rotate <filename-or-path>=<90|180|270> ...] \
          [--marker <filename-or-path>=<label text> | <label text> ...]"
     );
 }
@@ -82,6 +85,7 @@ fn parse_args() -> Result<Args, Box<dyn std::error::Error>> {
     let mut rotate_overrides = HashMap::new();
     let mut marker_overrides = HashMap::new();
     let mut intro_marker = None;
+    let mut timezone = None;
 
     let mut args = env::args().skip(1);
     while let Some(a) = args.next() {
@@ -96,6 +100,12 @@ fn parse_args() -> Result<Args, Box<dyn std::error::Error>> {
             "--dry-run" => dry_run = true,
             "--photo-seconds" => photo_seconds = args.next().ok_or("missing value for --photo-seconds")?.parse()?,
             "--no-overlays" => no_overlays = true,
+            "--timezone" => {
+                let raw = args.next().ok_or("missing value for --timezone (expected an offset like -03:00)")?;
+                timezone = Some(
+                    parse_utc_offset(&raw).ok_or_else(|| format!("--timezone expects an offset like -03:00 or +0100, got {raw:?}"))?,
+                );
+            }
             "--rotate" => {
                 let spec = args.next().ok_or("missing value for --rotate (expected <name>=<degrees>)")?;
                 let (name, deg) = spec.split_once('=').ok_or("--rotate expects <name>=<degrees>")?;
@@ -149,6 +159,7 @@ fn parse_args() -> Result<Args, Box<dyn std::error::Error>> {
         rotate_overrides,
         marker_overrides,
         intro_marker,
+        timezone,
     })
 }
 
@@ -722,7 +733,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if paths.is_empty() {
         return Err("no readable video or picture files found".into());
     }
-    let items = load_items(&paths)?;
+    let LoadedMedia { items, zoneless, fallback_zone } = load_items(&paths, args.timezone)?;
     let rotations: Vec<i32> = items
         .iter()
         .map(|item| {
@@ -793,6 +804,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     marker_indices.sort();
     for idx in marker_indices {
         println!("  marker before {:?}: {}", items[*idx].path.file_name().unwrap_or_default(), markers[idx]);
+    }
+    if zoneless > 0 {
+        let zone = match (fallback_zone, args.timezone.is_some()) {
+            (Some(zone), true) => format!("UTC{zone}, from --timezone"),
+            (Some(zone), false) => format!("UTC{zone}, the zone the other files record; --timezone overrides it"),
+            (None, _) => "this computer's time zone; --timezone overrides it".to_string(),
+        };
+        println!("  {zoneless} file(s) record no time zone, labeled in {zone}");
     }
     for (n, batch) in batches.iter().enumerate() {
         let bytes: u64 = batch.iter().map(|&i| items[i].size_bytes).sum();
