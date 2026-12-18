@@ -361,7 +361,7 @@ const HDR_TONEMAP: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt7
 /// HLG (`arib-std-b67`, iPhone's default) or PQ (`smpte2084`).
 fn is_hdr(path: &Path) -> bool {
     Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_transfer", "-of", "csv=p=0"])
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_transfer", "-of", "default=noprint_wrappers=1:nokey=1"])
         .arg(path)
         .output()
         .map(|out| matches!(String::from_utf8_lossy(&out.stdout).trim(), "arib-std-b67" | "smpte2084"))
