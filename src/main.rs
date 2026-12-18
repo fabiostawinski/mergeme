@@ -351,6 +351,38 @@ fn rotation_filter(deg: i32) -> &'static str {
     }
 }
 
+/// Linearizes HDR (HLG or PQ, BT.2020) footage, maps it into BT.709 with the
+/// Hable curve, and lands on 8-bit SDR, so phone HDR clips keep their
+/// contrast and colour instead of looking washed out next to SDR footage.
+const HDR_TONEMAP: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
+     tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,";
+
+/// Whether the first video stream of `path` uses an HDR transfer function:
+/// HLG (`arib-std-b67`, iPhone's default) or PQ (`smpte2084`).
+fn is_hdr(path: &Path) -> bool {
+    Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_transfer", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .map(|out| matches!(String::from_utf8_lossy(&out.stdout).trim(), "arib-std-b67" | "smpte2084"))
+        .unwrap_or(false)
+}
+
+/// Tone mapping needs `zscale` (libzimg), which not every ffmpeg build ships.
+fn tonemap_supported() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        Command::new("ffmpeg")
+            .args(["-hide_banner", "-filters"])
+            .output()
+            .map(|out| {
+                let list = String::from_utf8_lossy(&out.stdout);
+                list.contains(" zscale ") && list.contains(" tonemap ")
+            })
+            .unwrap_or(false)
+    })
+}
+
 fn audio_channels(path: &Path) -> Result<u32, Box<dyn std::error::Error>> {
     let out = Command::new("ffprobe")
         .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels", "-of", "default=noprint_wrappers=1:nokey=1"])
@@ -444,7 +476,11 @@ fn normalize_segment(
     if out_path.exists() {
         return Ok(out_path);
     }
-    let vf = segment_vf(caption, rotation_deg);
+    let hdr = is_hdr(src);
+    if hdr && !tonemap_supported() {
+        eprintln!("Warning: {src:?} is HDR but this ffmpeg has no zscale filter; it will look washed out.");
+    }
+    let vf = segment_vf(caption, rotation_deg, hdr && tonemap_supported());
     // CFR conversion quantizes video to a whole number of frames at
     // TARGET_FPS, very slightly different from the source's exact (sub
     // frame) duration; forcing every segment's audio AND video to this same
@@ -500,7 +536,7 @@ fn normalize_photo(
     if out_path.exists() {
         return Ok(out_path);
     }
-    let vf = segment_vf(caption, rotation_deg);
+    let vf = segment_vf(caption, rotation_deg, false);
     let duration = photo_seconds.to_string();
 
     // `-loop 1` is an image2-demuxer-only input option, but ffmpeg detects
@@ -527,10 +563,11 @@ fn normalize_photo(
 /// segments, so both land on the identical target spec the concat demuxer
 /// requires. `caption` is `None` when `--no-overlays` suppresses the
 /// burned-in date/time label.
-fn segment_vf(caption: Option<&str>, rotation_deg: i32) -> String {
+fn segment_vf(caption: Option<&str>, rotation_deg: i32, tonemap: bool) -> String {
     let rotate = rotation_filter(rotation_deg);
+    let tonemap = if tonemap { HDR_TONEMAP } else { "" };
     let base = format!(
-        "{rotate}scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=decrease:out_range=tv,\
+        "{tonemap}{rotate}scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=decrease:out_range=tv,\
          pad={TARGET_WIDTH}:{TARGET_HEIGHT}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={TARGET_FPS}"
     );
     match caption {
