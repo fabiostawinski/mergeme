@@ -16,6 +16,9 @@ const TARGET_HEIGHT: u32 = 1080;
 const TARGET_FPS: u32 = 30;
 const CRF: &str = "20";
 const PRESET: &str = "medium";
+/// 8-bit 4:2:0, the only pixel format every player and YouTube decodes, and
+/// the one every segment must share for the stream-copy concat to be valid.
+const PIX_FMT: &str = "yuv420p";
 const BUMPER_SECONDS: u32 = 5;
 // The title overlay spans the same duration as the opening month bumper it
 // appears over, so it doesn't disappear while that bumper is still showing.
@@ -359,6 +362,38 @@ fn rotation_filter(deg: i32) -> &'static str {
     }
 }
 
+/// Linearizes HDR (HLG or PQ, BT.2020) footage, maps it into BT.709 with the
+/// Hable curve, and lands on 8-bit SDR, so phone HDR clips keep their
+/// contrast and colour instead of looking washed out next to SDR footage.
+const HDR_TONEMAP: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
+     tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,";
+
+/// Whether the first video stream of `path` uses an HDR transfer function:
+/// HLG (`arib-std-b67`, iPhone's default) or PQ (`smpte2084`).
+fn is_hdr(path: &Path) -> bool {
+    Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_transfer", "-of", "default=noprint_wrappers=1:nokey=1"])
+        .arg(path)
+        .output()
+        .map(|out| matches!(String::from_utf8_lossy(&out.stdout).trim(), "arib-std-b67" | "smpte2084"))
+        .unwrap_or(false)
+}
+
+/// Tone mapping needs `zscale` (libzimg), which not every ffmpeg build ships.
+fn tonemap_supported() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        Command::new("ffmpeg")
+            .args(["-hide_banner", "-filters"])
+            .output()
+            .map(|out| {
+                let list = String::from_utf8_lossy(&out.stdout);
+                list.contains(" zscale ") && list.contains(" tonemap ")
+            })
+            .unwrap_or(false)
+    })
+}
+
 fn audio_channels(path: &Path) -> Result<u32, Box<dyn std::error::Error>> {
     let out = Command::new("ffprobe")
         .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels", "-of", "default=noprint_wrappers=1:nokey=1"])
@@ -406,6 +441,7 @@ fn generate_bumper(work_dir: &Path, name: &str, label: &str) -> Result<PathBuf, 
         "-c:v".into(), "libx264".into(),
         "-crf".into(), CRF.into(),
         "-preset".into(), PRESET.into(),
+        "-pix_fmt".into(), PIX_FMT.into(),
         "-c:a".into(), INTERMEDIATE_AUDIO_CODEC.into(),
         tmp_path_for(&out_path).to_string_lossy().into_owned(),
     ];
@@ -427,7 +463,7 @@ fn generate_outro(work_dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-f", "lavfi", "-i", &format!("color=c=black:s={TARGET_WIDTH}x{TARGET_HEIGHT}:d={OUTRO_SECONDS}:r={TARGET_FPS}")]);
     cmd.args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", &OUTRO_SECONDS.to_string()]);
-    cmd.args(["-c:v", "libx264", "-crf", CRF, "-preset", PRESET, "-c:a", INTERMEDIATE_AUDIO_CODEC]);
+    cmd.args(["-c:v", "libx264", "-crf", CRF, "-preset", PRESET, "-pix_fmt", PIX_FMT, "-c:a", INTERMEDIATE_AUDIO_CODEC]);
     cmd.arg(tmp_path_for(&out_path));
     run_checked_atomic(cmd, &out_path, "generating outro")?;
     Ok(out_path)
@@ -451,7 +487,11 @@ fn normalize_segment(
     if out_path.exists() {
         return Ok(out_path);
     }
-    let vf = segment_vf(caption, rotation_deg);
+    let hdr = is_hdr(src);
+    if hdr && !tonemap_supported() {
+        eprintln!("Warning: {src:?} is HDR but this ffmpeg has no zscale filter; it will look washed out.");
+    }
+    let vf = segment_vf(caption, rotation_deg, hdr && tonemap_supported());
     // CFR conversion quantizes video to a whole number of frames at
     // TARGET_FPS, very slightly different from the source's exact (sub
     // frame) duration; forcing every segment's audio AND video to this same
@@ -487,7 +527,7 @@ fn normalize_segment(
     }
     cmd.args(["-t", &target_duration.to_string()]);
 
-    cmd.args(["-c:v", "libx264", "-crf", CRF, "-preset", PRESET, "-c:a", INTERMEDIATE_AUDIO_CODEC]);
+    cmd.args(["-c:v", "libx264", "-crf", CRF, "-preset", PRESET, "-pix_fmt", PIX_FMT, "-c:a", INTERMEDIATE_AUDIO_CODEC]);
     cmd.arg(tmp_path_for(&out_path));
     run_checked_atomic(cmd, &out_path, &format!("normalizing {name}"))?;
     Ok(out_path)
@@ -507,7 +547,7 @@ fn normalize_photo(
     if out_path.exists() {
         return Ok(out_path);
     }
-    let vf = segment_vf(caption, rotation_deg);
+    let vf = segment_vf(caption, rotation_deg, false);
     let duration = photo_seconds.to_string();
 
     // `-loop 1` is an image2-demuxer-only input option, but ffmpeg detects
@@ -524,7 +564,7 @@ fn normalize_photo(
     cmd.args(["-y", "-loop", "1", "-t", &duration]).arg("-i").arg(&png_path);
     cmd.args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", &duration]);
     cmd.arg("-vf").arg(&vf).args(["-r", &TARGET_FPS.to_string(), "-fps_mode", "cfr"]);
-    cmd.args(["-c:v", "libx264", "-crf", CRF, "-preset", PRESET, "-c:a", INTERMEDIATE_AUDIO_CODEC]);
+    cmd.args(["-c:v", "libx264", "-crf", CRF, "-preset", PRESET, "-pix_fmt", PIX_FMT, "-c:a", INTERMEDIATE_AUDIO_CODEC]);
     cmd.arg(tmp_path_for(&out_path));
     run_checked_atomic(cmd, &out_path, &format!("normalizing {name}"))?;
     Ok(out_path)
@@ -534,10 +574,11 @@ fn normalize_photo(
 /// segments, so both land on the identical target spec the concat demuxer
 /// requires. `caption` is `None` when `--no-overlays` suppresses the
 /// burned-in date/time label.
-fn segment_vf(caption: Option<&str>, rotation_deg: i32) -> String {
+fn segment_vf(caption: Option<&str>, rotation_deg: i32, tonemap: bool) -> String {
     let rotate = rotation_filter(rotation_deg);
+    let tonemap = if tonemap { HDR_TONEMAP } else { "" };
     let base = format!(
-        "{rotate}scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=decrease,\
+        "{tonemap}{rotate}scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=decrease:out_range=tv,\
          pad={TARGET_WIDTH}:{TARGET_HEIGHT}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={TARGET_FPS}"
     );
     match caption {
@@ -698,7 +739,7 @@ fn build_final(
     cmd.arg("-y").arg("-i").arg(concat_path).arg("-i").arg(&mixed_audio);
     cmd.arg("-filter_complex").arg(format!("[0:v]{drawtext}"));
     cmd.args(["-map", "[vout]", "-map", "1:a"]);
-    cmd.args(["-c:v", "libx264", "-crf", CRF, "-preset", PRESET, "-c:a", "copy"]);
+    cmd.args(["-c:v", "libx264", "-crf", CRF, "-preset", PRESET, "-pix_fmt", PIX_FMT, "-c:a", "copy"]);
     cmd.arg(tmp_path_for(out_path));
     run_checked_atomic(cmd, out_path, "final assembly")
 }
